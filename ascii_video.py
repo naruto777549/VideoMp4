@@ -1,150 +1,204 @@
+import json
+import os
+import shutil
+import subprocess
 import sys
-import cv2
-import numpy as np
-import pygame
+import time
 
 # ==========================================
 # Configuration Constants
 # ==========================================
-VIDEO_PATH = "eyes.mp4"
-COLS = 180
-CELL_W = 6
-CELL_H = 10
+VIDEO_PATH = "eyes.mp4"   # Ya full path dein, jaise "/sdcard/Download/eyes.mp4"
 ASCII_CHARS = " .:-=+*#%@"
 FPS = 30
+CHAR_ASPECT = 0.5         # Terminal font tall hota hai, aspect ratio fix karne ke liye
 
 
-def load_video_frames(path, cols):
-    """
-    Loads all frames from a video, converts them to grayscale, resizes them
-    to match the ASCII character grid, and maps brightness values to character indices.
-    """
-    # Open the video file
-    cap = cv2.VideoCapture(path)
-    if not cap.isOpened():
-        print("Error: Could not open video")
+def get_video_dimensions(path):
+    """ffprobe se video ki width aur height nikalta hai (mobile rotation ke sath)."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+        "-of", "json",
+        path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print("Error: Video open nahi ho pa rahi. Path ya file check karein.")
         sys.exit(1)
 
-    raw_frames = []
-    rows = None
+    info = json.loads(result.stdout)
+    if not info.get("streams"):
+        print("Error: Is file mein koi video stream nahi mili.")
+        sys.exit(1)
 
-    # Read every frame from the video
-    while True:
-        ret, frame = cap.read()
-        if not ret:
+    stream = info["streams"][0]
+    width = int(stream["width"])
+    height = int(stream["height"])
+
+    # Phone se shoot hui vertical reels ki rotation handle karein
+    rotation = 0
+    tags = stream.get("tags", {})
+    if "rotate" in tags:
+        rotation = int(float(tags["rotate"]))
+    for side in stream.get("side_data_list", []):
+        if "rotation" in side:
+            rotation = int(float(side["rotation"]))
+
+    if abs(rotation) in (90, 270):
+        width, height = height, width
+
+    return width, height
+
+
+def read_exact(stream, size):
+    """Pipe se poora ek frame read karne ke liye helper function."""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
             break
+        buf.extend(chunk)
+    return bytes(buf)
 
-        # Convert frame from BGR (OpenCV default) to grayscale
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        # Calculate grid height once using the first frame's dimensions
-        # Multiplying by (CELL_W / CELL_H) compensates for tall monospace characters
-        if rows is None:
-            height, width = gray.shape
-            aspect_ratio = height / width
-            rows = int(aspect_ratio * cols * (CELL_W / CELL_H))
+def load_video_frames(path):
+    """
+    FFmpeg se frames grayscale mein resize karke load karta hai,
+    contrast fix karta hai (flickering rokne ke liye), aur ASCII frames banata hai.
+    """
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("Error: ffmpeg install nahi hai. Pehle 'pkg install ffmpeg' chalayein.")
+        sys.exit(1)
 
-        # Resize grayscale frame to (cols, rows) using INTER_AREA for clean downscaling
-        resized = cv2.resize(gray, (cols, rows), interpolation=cv2.INTER_AREA)
+    if not os.path.exists(path):
+        print(f"Error: File nahi mili -> {path}")
+        sys.exit(1)
 
-        # Store as float32 for accurate contrast normalization later
-        raw_frames.append(resized.astype(np.float32))
+    # Video dimensions aur Termux terminal size check karein
+    vid_w, vid_h = get_video_dimensions(path)
+    term_cols, term_rows = shutil.get_terminal_size((80, 24))
 
-    cap.release()
+    max_cols = max(10, term_cols - 1)
+    max_rows = max(10, term_rows - 1)
+
+    # Screen mein perfectly fit hone ke liye cols aur rows calculate karein
+    aspect_ratio = vid_h / vid_w
+    cols = max_cols
+    rows = int(aspect_ratio * cols * CHAR_ASPECT)
+
+    if rows > max_rows:
+        rows = max_rows
+        cols = max(1, int(rows / (aspect_ratio * CHAR_ASPECT)))
+
+    # FFmpeg se 30 FPS grayscale raw frames extract karein
+    cmd = [
+        "ffmpeg", "-v", "error",
+        "-i", path,
+        "-vf", f"fps={FPS},scale={cols}:{rows}:flags=area,format=gray",
+        "-f", "rawvideo",
+        "-pix_fmt", "gray",
+        "pipe:1",
+    ]
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    frame_size = cols * rows
+    raw_frames = []
+
+    while True:
+        frame = read_exact(proc.stdout, frame_size)
+        if len(frame) < frame_size:
+            break
+        raw_frames.append(frame)
+
+    proc.wait()
 
     if not raw_frames:
-        print("Error: No frames found in video")
+        print("Error: Video se koi frame load nahi hua.")
         sys.exit(1)
 
-    # Stack all frames into a single 3D NumPy array (num_frames, rows, cols)
-    stack = np.array(raw_frames, dtype=np.float32)
+    # Poori video ka 5th aur 95th percentile nikalna (fixed contrast, no flicker)
+    all_bytes = b"".join(raw_frames)
+    hist = [all_bytes.count(v) for v in range(256)]
+    total_pixels = len(all_bytes)
 
-    # Compute a fixed contrast range across the entire video to prevent flickering
-    lo = np.percentile(stack, 5)
-    hi = np.percentile(stack, 95)
+    lo_target = total_pixels * 0.05
+    hi_target = total_pixels * 0.95
 
-    # Prevent division by zero if the video has uniform brightness
+    cumulative = 0
+    lo, hi = 0, 255
+    found_lo = False
+
+    for val, count in enumerate(hist):
+        cumulative += count
+        if not found_lo and cumulative >= lo_target:
+            lo = val
+            found_lo = True
+        if cumulative >= hi_target:
+            hi = val
+            break
+
     if hi <= lo:
-        hi = lo + 1.0
+        hi = lo + 1
 
-    # Normalize brightness to [0.0, 1.0] and map to ASCII_CHARS index values
+    # Fast conversion ke liye 256-entry lookup table banayein
+    max_idx = len(ASCII_CHARS) - 1
+    lut_chars = []
+    for val in range(256):
+        norm = (val - lo) / (hi - lo)
+        if norm < 0.0:
+            norm = 0.0
+        elif norm > 1.0:
+            norm = 1.0
+        lut_chars.append(ASCII_CHARS[int(norm * max_idx)])
+
+    table = "".join(lut_chars).encode("ascii")
+
+    # Screen ke beech mein center karne ke liye padding
+    left_pad = " " * max(0, (max_cols - cols) // 2)
+
+    # Har frame ko ready-to-print string mein convert karein
     ascii_frames = []
-    max_index = len(ASCII_CHARS) - 1
+    for frame in raw_frames:
+        mapped = frame.translate(table).decode("ascii")
+        lines = [left_pad + mapped[i:i + cols] for i in range(0, frame_size, cols)]
+        # \033[H cursor ko top-left pe le jata hai bina screen blink kiye
+        ascii_frames.append("\033[H" + "\n".join(lines))
 
-    for frame in stack:
-        normalized = np.clip((frame - lo) / (hi - lo), 0.0, 1.0)
-        indices = (normalized * max_index).astype(np.int32)
-        ascii_frames.append(indices)
-
-    return ascii_frames, rows
+    return ascii_frames
 
 
 def main():
-    """
-    Loads the processed ASCII frames and plays them in a looping Pygame window.
-    """
-    print("Loading and processing video frames...")
-    ascii_frames, rows = load_video_frames(VIDEO_PATH, COLS)
+    print("Video load aur process ho rahi hai, thoda wait karein...")
+    ascii_frames = load_video_frames(VIDEO_PATH)
 
-    # Initialize Pygame and create the display window
-    pygame.init()
-    win_w = COLS * CELL_W
-    win_h = rows * CELL_H
-    screen = pygame.display.set_mode((win_w, win_h))
-    pygame.display.set_caption("ASCII Video Player")
+    frame_duration = 1.0 / FPS
 
-    # Colors and monospace font setup
-    BLACK = (0, 0, 0)
-    WHITE = (255, 255, 255)
-    font = pygame.font.SysFont("monospace", 10)
+    # Screen clear karein aur cursor hide karein
+    sys.stdout.write("\033[2J\033[?25l")
+    sys.stdout.flush()
 
-    # Pre-render each ASCII character once into a Surface for fast blitting
-    char_surfaces = [
-        font.render(char, True, WHITE, BLACK).convert()
-        for char in ASCII_CHARS
-    ]
+    try:
+        next_time = time.perf_counter()
+        # Video forever loop mein play karein
+        while True:
+            for frame in ascii_frames:
+                sys.stdout.write(frame)
+                sys.stdout.flush()
 
-    clock = pygame.time.Clock()
-    total_frames = len(ascii_frames)
-    frame_index = 0
-    running = True
-
-    # Main animation loop
-    while running:
-        # Handle window close button and ESC key
-        for event in pygame.event.get():
-            if event.type == pygame.QUIT:
-                running = False
-            elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                running = False
-
-        # Clear the screen to black before drawing the next frame
-        screen.fill(BLACK)
-
-        # Convert current NumPy frame to a Python list for faster per-cell iteration
-        current_frame = ascii_frames[frame_index].tolist()
-
-        # Draw each character at its corresponding (x, y) grid position
-        for row in range(rows):
-            y = row * CELL_H
-            row_indices = current_frame[row]
-            for col in range(COLS):
-                char_idx = row_indices[col]
-                if char_idx == 0:
-                    continue  # Skip spaces since the background is already black
-                x = col * CELL_W
-                screen.blit(char_surfaces[char_idx], (x, y))
-
-        # Update the display window
-        pygame.display.flip()
-
-        # Advance to the next frame and loop back to the start when finished
-        frame_index = (frame_index + 1) % total_frames
-
-        # Cap playback speed at 30 FPS
-        clock.tick(FPS)
-
-    pygame.quit()
+                next_time += frame_duration
+                sleep_time = next_time - time.perf_counter()
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                else:
+                    next_time = time.perf_counter()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Band karne par cursor aur terminal colors wapas normal karein
+        sys.stdout.write("\033[?25h\033[0m\n")
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
